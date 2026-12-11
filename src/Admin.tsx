@@ -1,22 +1,19 @@
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { supabase } from './lib/supabase';
-import {
-  ShieldCheck, LogOut, RefreshCw, Search,
-  Users, FileText, CheckCircle, XCircle, Clock
-} from 'lucide-react';
 
 type Attempt = {
   id: string;
   student_name: string;
   student_email: string;
   question_ids: string[];
-  answers: { question_id: string; selected_option: number | null }[];
-  score: number;
-  correct_count: number;
-  incorrect_count: number;
-  unanswered_count: number;
-  section_scores: Record<string, number>;
+  answers: { question_id: string; selected_option: number | null }[] | null;
+  score: number | null;
+  correct_count: number | null;
+  incorrect_count: number | null;
+  unanswered_count: number | null;
+  section_scores: Record<string, number> | null;
   status: string;
   started_at: string;
   submitted_at: string | null;
@@ -29,56 +26,31 @@ type Question = {
   prompt: string;
   options: string[];
   correct_option: number;
-  explanation: string;
+  explanation: string | null;
 };
 
 export default function Admin() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loggedIn, setLoggedIn] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [checking, setChecking] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [attempts, setAttempts] = useState<Attempt[]>([]);
+  const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<Attempt | null>(null);
   const [questions, setQuestions] = useState<Question[]>([]);
-  const [search, setSearch] = useState('');
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState('');
 
-  async function verifyAdmin() {
+  const loadAttempts = useCallback(async () => {
     if (!supabase) {
       setError('Supabase is not configured.');
-      setLoading(false);
       return;
     }
-
-    const { data: sessionData } = await supabase.auth.getSession();
-
-    if (!sessionData.session) {
-      setLoggedIn(false);
-      setLoading(false);
-      return;
-    }
-
-    const { data, error: verifyError } =
-      await supabase.rpc('is_snap_admin');
-
-    if (verifyError || data !== true) {
-      await supabase.auth.signOut();
-      setError('Access denied. This account is not an admin.');
-      setLoggedIn(false);
-      setLoading(false);
-      return;
-    }
-
-    setLoggedIn(true);
-    await loadAttempts();
-    setLoading(false);
-  }
-
-  async function loadAttempts() {
-    if (!supabase) return;
 
     setBusy(true);
+    setError('');
 
     const { data, error: queryError } = await supabase
       .from('attempts')
@@ -89,24 +61,60 @@ export default function Admin() {
       setError(queryError.message);
     } else {
       setAttempts((data || []) as Attempt[]);
-      setError('');
     }
 
     setBusy(false);
-  }
+  }, []);
+
+  const verifyAdmin = useCallback(async () => {
+    if (!supabase) {
+      setError('Supabase is not configured. Check your environment variables.');
+      setChecking(false);
+      return;
+    }
+
+    const { data: sessionData } = await supabase.auth.getSession();
+
+    if (!sessionData.session) {
+      setLoggedIn(false);
+      setChecking(false);
+      return;
+    }
+
+    const { data, error: adminError } = await supabase.rpc('is_snap_admin');
+
+    if (adminError || data !== true) {
+      await supabase.auth.signOut();
+      setLoggedIn(false);
+      setError('This account is not authorised as a SNAP administrator.');
+      setChecking(false);
+      return;
+    }
+
+    setLoggedIn(true);
+    setChecking(false);
+    await loadAttempts();
+  }, [loadAttempts]);
+
+  useEffect(() => {
+    void verifyAdmin();
+  }, [verifyAdmin]);
 
   async function login(e: React.FormEvent) {
     e.preventDefault();
-    if (!supabase) return;
-
-    setBusy(true);
     setError('');
 
-    const { error: loginError } =
-      await supabase.auth.signInWithPassword({
-        email: email.trim(),
-        password
-      });
+    if (!supabase) {
+      setError('Supabase is not configured.');
+      return;
+    }
+
+    setBusy(true);
+
+    const { error: loginError } = await supabase.auth.signInWithPassword({
+      email: email.trim(),
+      password
+    });
 
     if (loginError) {
       setError(loginError.message);
@@ -114,7 +122,18 @@ export default function Admin() {
       return;
     }
 
-    await verifyAdmin();
+    const { data, error: adminError } = await supabase.rpc('is_snap_admin');
+
+    if (adminError || data !== true) {
+      await supabase.auth.signOut();
+      setError('Login successful, but this user is not on the admin allowlist.');
+      setBusy(false);
+      return;
+    }
+
+    setLoggedIn(true);
+    setPassword('');
+    await loadAttempts();
     setBusy(false);
   }
 
@@ -126,93 +145,101 @@ export default function Admin() {
   }
 
   async function openAttempt(attempt: Attempt) {
-    if (!supabase) return;
-
     setSelected(attempt);
     setQuestions([]);
-    setError('');
+    setDetailError('');
+
+    if (!supabase) {
+      setDetailError('Supabase is not configured.');
+      return;
+    }
 
     const ids = attempt.question_ids || [];
 
-    if (!ids.length) return;
+    if (ids.length === 0) {
+      setDetailError('This attempt does not contain question IDs.');
+      return;
+    }
 
-    const { data, error: questionError } = await supabase
+    setDetailLoading(true);
+
+    const { data, error: queryError } = await supabase
       .from('questions')
       .select('id, section, prompt, options, correct_option, explanation')
       .in('id', ids);
 
-    if (questionError) {
-      setError(questionError.message);
-      return;
+    if (queryError) {
+      setDetailError(queryError.message);
+    } else {
+      const fetched = (data || []) as Question[];
+      const ordered = ids
+        .map(questionId => fetched.find(question => question.id === questionId))
+        .filter((question): question is Question => Boolean(question));
+
+      setQuestions(ordered);
+
+      if (ordered.length !== ids.length) {
+        setDetailError('Some questions could not be loaded. Check the question bank and admin permissions.');
+      }
     }
 
-    const ordered = ids
-      .map(id => (data || []).find(q => q.id === id))
-      .filter(Boolean) as Question[];
-
-    setQuestions(ordered);
+    setDetailLoading(false);
   }
 
   function exportCSV() {
     const headers = [
-      'Student Name', 'Email', 'Score',
-      'Correct', 'Incorrect', 'Unanswered',
-      'Status', 'Submitted At'
+      'Student Name', 'Email', 'Score', 'Correct', 'Incorrect',
+      'Unanswered', 'Status', 'Started At', 'Submitted At'
     ];
 
     const rows = attempts.map(a => [
       a.student_name,
       a.student_email,
-      a.score,
-      a.correct_count,
-      a.incorrect_count,
-      a.unanswered_count,
+      a.score ?? '',
+      a.correct_count ?? '',
+      a.incorrect_count ?? '',
+      a.unanswered_count ?? '',
       a.status,
-      a.submitted_at || ''
+      a.started_at,
+      a.submitted_at ?? ''
     ]);
 
+    const escapeCSV = (value: string | number) =>
+      `"${String(value).replace(/"/g, '""')}"`;
+
     const csv = [headers, ...rows]
-      .map(row =>
-        row.map(value =>
-          `"${String(value ?? '').replace(/"/g, '""')}"`
-        ).join(',')
-      )
+      .map(row => row.map(value => escapeCSV(value)).join(','))
       .join('\n');
 
-    const blob = new Blob([csv], {
-      type: 'text/csv;charset=utf-8;'
-    });
-
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'snap-student-results.csv';
-    link.click();
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'snap-mock-test-results.csv';
+    anchor.click();
     URL.revokeObjectURL(url);
   }
 
-  useEffect(() => {
-    void verifyAdmin();
-  }, []);
+  const filteredAttempts = attempts.filter(attempt => {
+    const term = search.toLowerCase();
+    return (
+      attempt.student_name.toLowerCase().includes(term) ||
+      attempt.student_email.toLowerCase().includes(term)
+    );
+  });
 
-  const filtered = attempts.filter(a =>
-    `${a.student_name} ${a.student_email}`
-      .toLowerCase()
-      .includes(search.toLowerCase())
-  );
-
-  if (loading) {
-    return <main className="admin-page">Checking admin access...</main>;
+  if (checking) {
+    return <main className="narrow"><div className="panel">Checking admin access...</div></main>;
   }
 
   if (!loggedIn) {
     return (
-      <main className="admin-page">
-        <div className="admin-login panel">
-          <div className="admin-logo"><ShieldCheck size={30} /></div>
+      <main className="narrow">
+        <Link to="/" className="back">← Go to Home</Link>
+        <div className="panel admin-login">
           <div className="eyebrow">SNAP MOCK TEST</div>
-          <h2>Admin Login</h2>
-          <p className="muted">Sign in with your authorised admin account.</p>
+          <h1>Administrator Login</h1>
+          <p className="muted">Sign in using your authorised Supabase admin account.</p>
 
           <form className="form" onSubmit={login}>
             <label>
@@ -239,8 +266,8 @@ export default function Admin() {
 
             {error && <p className="error">{error}</p>}
 
-            <button className="primary-btn full" disabled={busy}>
-              {busy ? 'Verifying...' : 'Secure Admin Login'}
+            <button className="primary-btn full" disabled={busy} type="submit">
+              {busy ? 'Signing in...' : 'Sign in'}
             </button>
           </form>
         </div>
@@ -248,97 +275,96 @@ export default function Admin() {
     );
   }
 
-  const average = attempts.length
-    ? attempts.reduce((sum, a) => sum + Number(a.score || 0), 0) / attempts.length
-    : 0;
-
   return (
     <main className="admin-page">
       <header className="admin-header">
         <div>
           <div className="eyebrow">SNAP MOCK TEST</div>
           <h1>Admin Dashboard</h1>
-          <p className="muted">Student performance and test management</p>
+          <p className="muted">Manage and review student mock test attempts.</p>
         </div>
 
         <div className="admin-actions">
-          <button className="secondary-btn" onClick={() => void loadAttempts()}>
-            <RefreshCw size={16} /> Refresh
+          <Link to="/" className="secondary-btn">← Home</Link>
+          <button className="secondary-btn" onClick={() => void loadAttempts()} disabled={busy}>
+            {busy ? 'Refreshing...' : '↻ Refresh'}
           </button>
-          <button className="secondary-btn" onClick={logout}>
-            <LogOut size={16} /> Logout
-          </button>
+          <button className="secondary-btn" onClick={exportCSV}>Export CSV</button>
+          <button className="secondary-btn" onClick={() => void logout()}>Logout</button>
         </div>
       </header>
 
       {error && <p className="error">{error}</p>}
 
       <section className="admin-cards">
-        <div><Users /><b>{attempts.length}</b><small>Total Attempts</small></div>
-        <div><FileText /><b>{attempts.filter(a => a.status === 'submitted').length}</b><small>Submitted</small></div>
-        <div><CheckCircle /><b>{attempts.reduce((s, a) => s + (a.correct_count || 0), 0)}</b><small>Correct Answers</small></div>
-        <div><Clock /><b>{average.toFixed(2)}</b><small>Average Score</small></div>
+        <div className="admin-stat-card">
+          <span>Total attempts</span>
+          <strong>{attempts.length}</strong>
+        </div>
+        <div className="admin-stat-card">
+          <span>Submitted</span>
+          <strong>{attempts.filter(a => a.status === 'submitted').length}</strong>
+        </div>
+        <div className="admin-stat-card">
+          <span>In progress</span>
+          <strong>{attempts.filter(a => a.status === 'in_progress').length}</strong>
+        </div>
+        <div className="admin-stat-card">
+          <span>Unique students</span>
+          <strong>{new Set(attempts.map(a => a.student_email.toLowerCase())).size}</strong>
+        </div>
       </section>
 
-      <section className="admin-table-panel panel">
-        <div className="admin-title">
+      <section className="panel admin-table-panel">
+        <div className="admin-table-heading">
           <div>
-            <h2>Student Attempts</h2>
-            <p className="muted">{filtered.length} records found</p>
+            <h2>Student attempts</h2>
+            <p className="muted">Select an attempt to inspect its answers.</p>
           </div>
-          <button className="primary-btn" onClick={exportCSV}>
-            Export CSV
-          </button>
-        </div>
-
-        <div className="admin-search">
-          <Search size={18} />
           <input
+            className="admin-search"
             value={search}
             onChange={e => setSearch(e.target.value)}
-            placeholder="Search student name or email..."
+            placeholder="Search name or email..."
           />
         </div>
 
-        {busy && <p className="muted">Loading attempts...</p>}
-
         <div className="table-scroll">
-          <table>
+          <table className="admin-table">
             <thead>
               <tr>
                 <th>Student</th>
+                <th>Email</th>
                 <th>Score</th>
                 <th>Correct</th>
-                <th>Wrong</th>
-                <th>Unanswered</th>
+                <th>Incorrect</th>
                 <th>Status</th>
-                <th>Details</th>
+                <th>Action</th>
               </tr>
             </thead>
             <tbody>
-              {filtered.map(a => (
-                <tr key={a.id}>
+              {filteredAttempts.map(attempt => (
+                <tr key={attempt.id}>
+                  <td>{attempt.student_name}</td>
+                  <td>{attempt.student_email}</td>
+                  <td>{attempt.score ?? '—'}</td>
+                  <td>{attempt.correct_count ?? '—'}</td>
+                  <td>{attempt.incorrect_count ?? '—'}</td>
                   <td>
-                    <b>{a.student_name}</b>
-                    <small className="admin-email">{a.student_email}</small>
+                    <span className={`status-pill ${attempt.status}`}>
+                      {attempt.status}
+                    </span>
                   </td>
-                  <td>{Number(a.score || 0).toFixed(2)}</td>
-                  <td>{a.correct_count}</td>
-                  <td>{a.incorrect_count}</td>
-                  <td>{a.unanswered_count}</td>
-                  <td>{a.status}</td>
                   <td>
-                    <button
-                      className="secondary-btn"
-                      onClick={() => void openAttempt(a)}
-                    >
-                      View
+                    <button className="table-action" onClick={() => void openAttempt(attempt)}>
+                      View details
                     </button>
                   </td>
                 </tr>
               ))}
-              {!filtered.length && (
-                <tr><td colSpan={7}>No attempts found.</td></tr>
+
+              {filteredAttempts.length === 0 && (
+                <tr><td colSpan={7} className="empty-table">No attempts found.</td></tr>
               )}
             </tbody>
           </table>
@@ -347,69 +373,66 @@ export default function Admin() {
 
       {selected && (
         <section className="panel admin-detail">
-          <div className="admin-title">
+          <div className="detail-heading">
             <div>
               <div className="eyebrow">ATTEMPT ANALYSIS</div>
               <h2>{selected.student_name}</h2>
               <p className="muted">{selected.student_email}</p>
             </div>
-            <button className="secondary-btn" onClick={() => setSelected(null)}>
-              Close
-            </button>
+            <button className="secondary-btn" onClick={() => setSelected(null)}>Close</button>
           </div>
 
           <div className="admin-summary">
-            <span>Score: <b>{Number(selected.score).toFixed(2)}</b></span>
-            <span>Correct: <b>{selected.correct_count}</b></span>
-            <span>Wrong: <b>{selected.incorrect_count}</b></span>
-            <span>Unanswered: <b>{selected.unanswered_count}</b></span>
+            <div><span>Score</span><strong>{selected.score ?? '—'}</strong></div>
+            <div><span>Correct</span><strong>{selected.correct_count ?? '—'}</strong></div>
+            <div><span>Incorrect</span><strong>{selected.incorrect_count ?? '—'}</strong></div>
+            <div><span>Unanswered</span><strong>{selected.unanswered_count ?? '—'}</strong></div>
           </div>
 
-          {questions.length === 0 ? (
-            <p className="muted">Loading question analysis...</p>
-          ) : questions.map((q, index) => {
-            const answer = (selected.answers || []).find(
-              a => a.question_id === q.id
-            );
+          {detailLoading && <p>Loading question analysis...</p>}
+          {detailError && <p className="error">{detailError}</p>}
+
+          {!detailLoading && questions.map((question, index) => {
+            const answer = selected.answers?.find(a => a.question_id === question.id);
             const chosen = answer?.selected_option ?? null;
-            const correct = chosen === q.correct_option;
+            const isCorrect = chosen === question.correct_option;
 
             return (
-              <article className="admin-question" key={q.id}>
+              <article className="admin-question" key={question.id}>
                 <div className="admin-question-meta">
-                  <b>Question {index + 1}</b>
-                  <span>{q.section}</span>
+                  <span>Question {index + 1} · {question.section}</span>
                   {chosen === null ? (
                     <span className="unanswered-label">Unanswered</span>
-                  ) : correct ? (
-                    <span className="correct-label"><CheckCircle size={14}/> Correct</span>
+                  ) : isCorrect ? (
+                    <span className="correct-label">Correct</span>
                   ) : (
-                    <span className="wrong-label"><XCircle size={14}/> Incorrect</span>
+                    <span className="wrong-label">Incorrect</span>
                   )}
                 </div>
 
-                <h3>{q.prompt}</h3>
+                <h3>{question.prompt}</h3>
 
                 <div className="admin-options">
-                  {q.options.map((option, i) => (
-                    <div
-                      key={i}
-                      className={[
-                        'admin-option',
-                        i === q.correct_option ? 'answer-correct' : '',
-                        i === chosen && !correct ? 'answer-wrong' : ''
-                      ].join(' ')}
-                    >
-                      <b>{String.fromCharCode(65 + i)}.</b> {option}
-                      {i === q.correct_option && ' — Correct answer'}
-                      {i === chosen && ' — Student selected'}
-                    </div>
-                  ))}
+                  {question.options.map((option, optionIndex) => {
+                    const correct = optionIndex === question.correct_option;
+                    const chosenOption = optionIndex === chosen;
+
+                    return (
+                      <div
+                        key={optionIndex}
+                        className={`admin-option ${correct ? 'answer-correct' : ''} ${chosenOption && !correct ? 'answer-wrong' : ''}`}
+                      >
+                        <b>{String.fromCharCode(65 + optionIndex)}.</b> {option}
+                        {correct && <strong> · Correct answer</strong>}
+                        {chosenOption && <strong> · Student answer</strong>}
+                      </div>
+                    );
+                  })}
                 </div>
 
-                {q.explanation && (
+                {question.explanation && (
                   <p className="admin-explanation">
-                    <b>Explanation:</b> {q.explanation}
+                    <b>Explanation:</b> {question.explanation}
                   </p>
                 )}
               </article>
